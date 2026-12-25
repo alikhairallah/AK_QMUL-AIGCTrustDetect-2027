@@ -1,21 +1,17 @@
-# make_data.py : Task 1 splits, training copies against the training set's shortcuts and for likely shifts in new texts,
-#                and four validation versions
+# make_data.py : the Task 1 training texts, with altered copies against the training set's shortcuts and for likely shifts in new
+#                texts, and the validation texts
 # Input:  python make_data.py [lid.176.bin]      (from the task folder; lid.176.bin only while data/group_lang.csv is missing)
-# Output: data/group_lang.csv (each group's language); data/splits/train.csv (90% of each language's groups + copies),
-#         val_clean.csv (the other 10%), val_cleaned.csv (endings completed, ** and source noise removed), val_attack.csv
-#         (DetectRL-X character attacks), val_shift.csv (opening-sentence crops; LGT paraphrased where data/paraphrases.csv has one)
-# Steps: 1- texts, labels, languages  2- validation groups  3- edit buckets  4- a copy of 20% of training rows against the
-#        label's shortcut  5- paraphrased LGT (data/paraphrases.csv, if present)  6- the HWT sources' noise in LGT and HLT copies,
-#        as often as in HWT  7- crops and character attacks, the same share of every language and label  8- validation versions
+# Output: data/group_lang.csv (each group's language); data/splits/train.csv (the 85,329 texts we trained on: 90% of each
+#         language's groups + copies), val_clean.csv (the other 10%)
+# Steps: 1- texts, labels, languages  2- validation groups  3- a copy of up to 20% of the training texts against the label's
+#        shortcut  4- the copies listed in copies.csv: the HWT sources' noise, crops, character attacks  5- files
 import bisect, json, os, random, re, sys, unicodedata
 from collections import Counter
-import numpy as np
 import pandas as pd
-from rapidfuzz.distance import Levenshtein
 from transformers import AutoTokenizer
 
-TRAIN, LANG, PARA, OUT = "data/train.json", "data/group_lang.csv", "data/paraphrases.csv", "data/splits"
-SEED, VAL_SHARE, P_COPY, P_CROP, P_ATTACK, CROPS = 42, 0.10, 0.20, 0.20, 0.15, (64, 128, 256, 512)
+TRAIN, LANG, COPIES, OUT = "data/train.json", "data/group_lang.csv", "copies.csv", "data/splits"
+SEED, VAL_SHARE, P_COPY = 42, 0.10, 0.20
 FIELDS = {"human_written_text": 0, "llm_generated_text": 1, "llm_refined_text": 2}
 END = re.compile(r"[.!?。！？؟…][\"”’»)\]]*$")
 STOP = re.compile(r"[.!?。！？؟][\"”’»)\]]*(?=\s|$)")
@@ -77,7 +73,7 @@ def add_noise(t, src):                                   # the noise of a noisy 
     for e in ENT.findall(src):                           # each after a random space
         i = rng.choice([m.end() for m in re.finditer(" ", s)] or [rng.randrange(len(s))])
         s = s[:i] + e + " " + s[i:]
-    return s if s != t else None
+    return s
 
 
 def clean(t):                                            # the same noise taken out
@@ -104,38 +100,18 @@ def perturb(t, lang):                                    # one DetectRL-X charac
             toks[i] = w[:j] + w[j + 1:]
         elif op == "zero_width":
             toks[i] = w[:j + 1] + rng.choice(ZW) + w[j + 1:]
-    s = ("" if lang == "zh" else " ").join(toks)
-    return s if s != t else None
+    return ("" if lang == "zh" else " ").join(toks)
 
 
 def crop(t, n):                                          # the text's opening whole sentences, n/2 to n Qwen tokens
     ends = [m.end() for m in BOUND.finditer(t) if m.end() < len(t)]
-    if not ends:
-        return None
     tok_ends = [b for a, b in tok(t, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]]
     fit = [e for e in ends if n // 2 <= bisect.bisect_right(tok_ends, e) <= n]
-    return t[:fit[-1]].rstrip() if fit else None
-
-
-def shorten(t):                                          # a crop at a random DetectRL-X length (the next length up if none fits)
-    n = rng.choice(CROPS)
-    for m in CROPS[CROPS.index(n):]:
-        s = crop(t, m)
-        if s:
-            return s
-    return None
+    return t[:fit[-1]].rstrip()
 
 
 def row(r, **kw):
     return {**{k: v for k, v in r._asdict().items() if k != "Index"}, **kw}
-
-
-def fill(g, fn, n, aug):                                 # n copies made by fn from random rows of g (rows it cannot change skipped)
-    out = []
-    for r in g.sample(frac=1, random_state=rng.randrange(2 ** 32)).itertuples():
-        if len(out) < n and (s := fn(r)):
-            out.append(row(r, id=f"{r.id}-{aug}", text=s, aug=aug))
-    return out
 
 
 # 1- texts, labels and each group's language (fastText lid.176, majority of its three texts, ties to the human text; saved)
@@ -156,16 +132,10 @@ for lang, g in d.drop_duplicates("group_id").groupby("lang"):
     ids = sorted(g.group_id)
     random.Random(SEED).shuffle(ids)
     val_groups |= set(ids[:round(VAL_SHARE * len(ids))])
-
-# 3- edit buckets (targets of Qwen3.5-9B-Base in aigc_task1.py, not used for the submission): HWT 0, HLT 1 or 2 (character
-#    similarity to its own HWT at or above, or below, its language's median over the training groups), LGT 3; copies, crops and
-#    paraphrases keep their source's bucket
-sim = d.group_id.map({r["group_id"]: Levenshtein.normalized_similarity(r["human_written_text"], r["llm_refined_text"]) for r in recs})
-med = sim[~d.group_id.isin(val_groups)].groupby(d.lang).median()
-d.insert(4, "bucket", np.select([d.label == 0, d.label == 1, sim >= d.lang.map(med)], [0, 3, 1], 2))
 val, train = d[d.group_id.isin(val_groups)], d[~d.group_id.isin(val_groups)]
 
-# 4- one changed copy for 20% of the training rows, against the label's shortcut
+# 3- one changed copy for up to 20% of the training texts (20% are drawn; a text that no change fits gets none), against the label's
+#    shortcut
 CHOICES = {0: (complete_end, clean), 1: (cut_mid,), 2: (complete_end, strip_bold)}
 copies = []
 for r in train.itertuples():
@@ -179,50 +149,33 @@ for r in train.itertuples():
             copies.append(row(r, id=f"{r.id}-{fn.__name__}", text=s, aug=fn.__name__))
             break
 
-# 5- paraphrases of LGT texts of train.json (data/paraphrases.csv), if present: training groups' ones as copies (we took them out
-#    again before training, see README.md), the others for val_shift
-para = pd.read_csv(PARA, keep_default_na=False) if os.path.exists(PARA) else pd.DataFrame(columns=["id", "group_id", "lang", "text"])
-pt = para[~para.group_id.isin(val_groups)]
-paras = pt.assign(id=pt.id + "-paraphrase", label=1, bucket=3, aug="paraphrase")[list(d.columns)]
-train = pd.concat([train, pd.DataFrame(copies), paras], ignore_index=True)
+# 4- the copies listed in copies.csv, in its order. We chose their texts at random. noise: broken Arabic, mojibake, ligatures and
+#    entities as in a random noisy HWT text of the same language, until its LGT and HLT texts have them about as often as its HWT texts.
+#    crop64 to crop512: the opening sentences, up to that many Qwen tokens, for about 20% of every language's and label's texts (a
+#    quarter at each length). perturb: one DetectRL-X character attack, for about 15% of them. skip: how many random numbers our run
+#    drew before this copy, to choose the texts and for copies that we did not use
+rows = {r["id"]: r for r in pd.concat([train, pd.DataFrame(copies)]).to_dict("records")}
+ANY, noisy = "|".join(SEEN.values()), {}                 # language -> its noisy HWT texts
+for r in rows.values():
+    if r["label"] == 0 and re.search(ANY, r["text"]):
+        noisy.setdefault(r["lang"], []).append(r["text"])
+for c in pd.read_csv(COPIES).itertuples():
+    src, aug = c.id.rsplit("-", 1)
+    r = rows[src]
+    rng.getrandbits(32 * c.skip)
+    if aug == "noise":
+        s = add_noise(r["text"], rng.choice(noisy[r["lang"]]))
+    elif aug == "perturb":
+        s = perturb(r["text"], r["lang"])
+    else:
+        s = crop(r["text"], int(aug[4:]))
+    rows[c.id] = {**r, "id": c.id, "text": s, "aug": aug}
+train = pd.DataFrame(list(rows.values()))
 
-# 6- the HWT sources' noise (broken Arabic, mojibake, ligatures, entities) in copies of LGT and HLT originals, until each language's
-#    LGT and HLT texts are noisy as often as its HWT texts; each copy carries the noise of a random noisy HWT text of that language
-ANY = "|".join(SEEN.values())
-noisy = []
-for (lang, y), g in train[train.label > 0].groupby(["lang", "label"]):
-    hw = train[(train.lang == lang) & (train.label == 0)].text
-    has = list(hw[hw.str.contains(ANY)])
-    h = len(has) / len(hw)
-    n = round(max(0, h - g.text.str.contains(ANY).mean()) * len(g) / (1 - h))
-    noisy += fill(g[g.aug == "none"], lambda r: add_noise(r.text, rng.choice(has)), n, "noise")
-train = pd.concat([train, pd.DataFrame(noisy)], ignore_index=True)
-
-# 7- copies of random texts, the same share of every language's and label's texts: opening-sentence crops, a quarter at each
-#    DetectRL-X length (64, 128, 256, 512 Qwen tokens), and one DetectRL-X character attack
-extra = []
-for (lang, y), g in train.groupby(["lang", "label"]):
-    for n in CROPS:
-        extra += fill(g, lambda r: crop(r.text, n), round(P_CROP * len(g) / len(CROPS)), f"crop{n}")
-    extra += fill(g, lambda r: perturb(r.text, r.lang), round(P_ATTACK * len(g)), "perturb")
-train = pd.concat([train, pd.DataFrame(extra)], ignore_index=True)
-
-# 8- four versions of the validation texts
-cleaned = [clean(t) or t for t in (strip_bold(t) or t for t in (complete_end(t) or t for t in val.text))]
-attack = [perturb(t, l) or t for t, l in zip(val.text, val.lang)]
-pv = dict(zip(para.id, para.text))
-shift = [(pv[i], "paraphrase") if i in pv else ((s, "crop") if (s := shorten(t)) else (t, "none")) for i, t in zip(val.id, val.text)]
+# 5- files
 os.makedirs(OUT, exist_ok=True)
 train.to_csv(f"{OUT}/train.csv", index=False)
 val.to_csv(f"{OUT}/val_clean.csv", index=False)
-val.assign(text=cleaned, aug="cleaned").to_csv(f"{OUT}/val_cleaned.csv", index=False)
-val.assign(text=attack, aug="attack").to_csv(f"{OUT}/val_attack.csv", index=False)
-val.assign(text=[s for s, a in shift], aug=[a for s, a in shift]).to_csv(f"{OUT}/val_shift.csv", index=False)
-
-print(f"groups: train {train.group_id.nunique():,}, val {val.group_id.nunique():,} | texts: train {len(train):,} (copies {len(copies):,}, "
-      f"paraphrases {len(paras):,}, noise {len(noisy):,}, crops and attacks {len(extra):,}), val {len(val):,} per version")
+print(f"groups: train {train.group_id.nunique():,}, val {val.group_id.nunique():,} | texts: train {len(train):,} "
+      f"({(train.aug == 'none').sum():,} official, {(train.aug != 'none').sum():,} copies), val {len(val):,}")
 print("train texts by label and change:", train.groupby(["label", "aug"]).size().to_dict())
-print("edit-bucket similarity medians:", med.round(3).to_dict(), "| train texts by bucket:", train.bucket.value_counts().sort_index().to_dict())
-print("val languages:", val.drop_duplicates("group_id").lang.value_counts().to_dict())
-print("val texts changed: cleaned", int((pd.Series(cleaned) != val.text.to_numpy()).sum()), "| attack", int((pd.Series(attack) != val.text.to_numpy()).sum()),
-      "| shift", Counter(a for s, a in shift))

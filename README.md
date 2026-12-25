@@ -9,6 +9,7 @@ We fine-tune Gemma-4-31B and Qwen3.8-27B with LoRA on the official training text
 | File | Purpose |
 |---|---|
 | `make_data.py` | Makes the training and validation data, with the altered copies |
+| `copies.csv` | The IDs of the texts we chose for encoding errors, short copies and character attacks |
 | `aigc_task1.py` | Trains one model, or loads the trained one, and scores the test file |
 | `ensemble.py` | Averages the two models and writes `prediction.json` |
 
@@ -28,19 +29,19 @@ pip install torch==2.14.1 transformers==5.23.0 peft==0.21.3 flash-linear-attenti
 
 ## Reproduce the predictions
 
-Unpack our two trained models from the [release page](https://github.com/alikhairallah/AK_QMUL-AIGCTrustDetect-2027/releases) into `outputs/`, as `outputs/gemma-4-31B_words1/` and `outputs/Qwen3.8-27B_words1/`, then run:
+Unpack our two trained models from the [release page](https://github.com/alikhairallah/AK_QMUL-AIGCTrustDetect-2027/releases) (online after the submission deadline) into `outputs/`, as `outputs/gemma-4-31B_words1/` and `outputs/Qwen3.8-27B_words1/`, then run:
 
 ```bash
 python make_data.py lid.176.bin
-python aigc_task1.py --model google/gemma-4-31B --words 1
-python aigc_task1.py --model Qwen/Qwen3.8-27B --words 1
-python ensemble.py testp2
+python aigc_task1.py --model google/gemma-4-31B
+python aigc_task1.py --model Qwen/Qwen3.8-27B
+python ensemble.py
 ```
 
 We used revision `5bbc2fb1` of Gemma-4-31B and `37561816` of Qwen3.8-27B. On another type of GPU a label can change in rare cases (one of 3,000 between an H100 and an A100 in our test).
 
 ## Train the models
 
-Without the trained models in `outputs/`, the same commands train them first (on an A100, about 25 hours for Gemma and 19 hours for Qwen). Run a command again to continue a stopped run.
+Without the trained models in `outputs/`, the same commands train them first (on an A100, about 25 hours for Gemma and 19 hours for Qwen). Run a command again to continue a stopped run. Our Gemma run stopped at a 24-hour limit and continued from step 10,000 of 10,667, with new random numbers for dropout.
 
-`make_data.py` prints 84,718 training texts, while we trained on the 85,329 in the report. When we made our altered copies, 3,775 paraphrases of official LGT texts were also in the file, so the script made 611 more copies. We removed the paraphrases and their copies before training. This does not affect the predictions of our trained models, but newly trained models can differ from ours.
+`make_data.py` makes exactly the 85,329 texts we trained on. Training on a GPU is not fully deterministic, so newly trained models can differ slightly from ours.
