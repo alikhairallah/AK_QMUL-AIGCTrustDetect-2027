@@ -1,0 +1,10 @@
+# task data and runtime outputs
+data/
+outputs/
+prediction.json
+*.bin
+*.zip
+
+# python
+__pycache__/
+*.pyc
